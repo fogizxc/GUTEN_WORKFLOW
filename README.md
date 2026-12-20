@@ -1,19 +1,20 @@
 # GUTEN_WORKFLOW
 
-Two-step Telegram-controlled Project Gutenberg scraping and ebook website publishing pipeline with separate permanent download and upload histories.
+Two-step Telegram-controlled Project Gutenberg scraping and ebook website publishing pipeline with dual-history duplicate protection, delete-protected permanent history ledgers, and automated backup/restore.
 
 ## Telegram Commands
 
-- `/run` (or `run`) — Prompts for a `.csv` file, checks `download_history` to skip pre-downloaded books, and packages new books into `downloads/<niche>/<id>_<slug>/`.
-- `/push` (or `push`) — Shows exact available range (`1` to `N`) in `downloads/`, asks how many to push, double-checks `upload_history` for duplicates, prices each book (₹49 / ₹59), uploads to `WEBAPP_API_URL`, records permanently in `upload_history`, and deletes only verified-uploaded local folders.
-- `/download_history` (or `/download_history export`) — View or export permanent download history (never deleted).
-- `/upload_history` (or `/upload_history export`) — View or export permanent upload history (never deleted).
-- `/status` — Overview of both histories, ready-to-push count, and free disk space.
-- `/cancel` — Cancel an active CSV or push prompt.
+- `/run` (or `run`) — Prompts for a `.csv` file, checks **both** `download_history` and `upload_history`, and downloads only genuinely new books into `downloads/`.
+- `/push` (or `push`) — Displays available range (`1` to `N`) in `downloads/`, double-checks `upload_history`, uploads with ₹49/₹59 pricing, records permanently in `upload_history`, and deletes only verified-uploaded local folders.
+- `/download_history` — View permanent Day-1-to-present download history (`export`, `search <query>`, `count`).
+- `/upload_history` — View permanent Day-1-to-present upload history (`export`, `export all`, `search <query>`, `count`).
+- `/backup` — Refreshes `state/backups/` and sends both history CSVs plus `history_backup.db` straight to Telegram.
+- `/restore_history` — Safely merges records from any backup `.csv` or `.db` without overwriting or deleting existing rows.
+- `/status` — Dashboard of both histories, ready-to-push count, backup status, and disk space.
+- `/cancel` — Cancels any active prompt.
 
-## Quick Start
+## Safety Guarantees
 
-1. Copy `.env.example` to `.env` and fill in `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USERS`.
-2. Install dependencies: `pip install -r requirements.txt`
-3. Start mock web app (for testing): `python3 mock_webapp.py`
-4. Start Telegram bot: `python3 bot.py`
+- **No History Deletion:** SQLite `BEFORE DELETE` triggers block deletion of recorded `download_history` and `upload_history` rows.
+- **Triple Duplicate Defense:** `/run` blocks any book found in either `download_history` or `upload_history`; `/push` checks `upload_history` twice and sends `Idempotency-Key: gutenberg-<book_id>`.
+- **Automatic Local Mirrors:** Every download and push refreshes `state/backups/download_history_backup.csv`, `state/backups/upload_history_backup.csv`, and `state/backups/history_backup.db`.

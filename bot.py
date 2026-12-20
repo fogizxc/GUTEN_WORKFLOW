@@ -3,13 +3,14 @@
 Interactive Two-Step Telegram Controller for GUTEN_WORKFLOW.
 
 Commands:
-  /run               (or type: run)  -> asks for a CSV file, checks download_history, downloads new books only
-  /push              (or type: push) -> shows available range (1 to N) in downloads/, waits for count,
-                                        double-checks upload_history, uploads with pricing, deletes uploaded folders
-  /download_history  [export]        -> permanent download history (never deleted)
-  /upload_history    [export]        -> permanent upload history (never deleted)
-  /status                            -> dashboard of both histories, ready-to-push count, and disk space
-  /cancel                            -> cancel current prompt
+  /run               (or: run)    -> asks for CSV, checks BOTH download_history & upload_history, downloads new books
+  /push              (or: push)   -> shows available range (1 to N), double-checks upload_history, uploads & cleans folders
+  /download_history  [export|search <q>|count] -> permanent download history (never deleted)
+  /upload_history    [export [all]|search <q>|count] -> permanent upload history (never deleted)
+  /backup                         -> sends both history CSVs + history_backup.db to Telegram for cloud safekeeping
+  /restore_history                -> upload a backup .csv or .db file to safely merge missing history rows
+  /status                         -> overview of both histories, ready books, backup state & disk space
+  /cancel                         -> cancel current prompt
 """
 
 import asyncio
@@ -39,6 +40,9 @@ from publisher import (
     export_history_table_csv,
     get_download_history_report,
     get_upload_history_report,
+    restore_history_from_file,
+    search_history,
+    sync_history_backups,
 )
 
 load_dotenv()
@@ -76,17 +80,33 @@ async def check_auth(update: Update) -> bool:
 
 def format_download_report(res: dict) -> str:
     header = "✅ Download Complete" if res["fetcher_exit_code"] == 0 else "⚠️ Download Finished with Error"
+    total_skipped = (
+        res["skipped_download_only"]
+        + res["skipped_upload_only"]
+        + res["skipped_both_histories"]
+        + res["skipped_csv_duplicates"]
+    )
     lines = [
         header,
         f"• CSV File: {res['csv_name']} ({res['csv_rows']} row(s))",
-        f"• Skipped (already in download history): {res['skipped_download_history']}",
+        f"• Skipped (already in download history): {res['skipped_download_only']}",
+        f"• Skipped (already in upload history [{res['environment']}]): {res['skipped_upload_only']}",
+        f"• Skipped (in BOTH histories): {res['skipped_both_histories']}",
+    ]
+    if res.get("skipped_csv_duplicates"):
+        lines.append(f"• Skipped (duplicate rows inside CSV): {res['skipped_csv_duplicates']}")
+    lines.extend([
+        f"• Total Blocked Duplicates: {total_skipped}",
         f"• Newly Downloaded: {res['newly_downloaded']}",
         f"• Unavailable / Not Found: {res['unavailable']}",
-    ]
+    ])
     if res.get("unmatched"):
         lines.append(f"• Unmatched CSV rows: {res['unmatched']}")
-    lines.append(f"• Ready in downloads/ to push: {res['ready_to_push']}")
-    lines.append(f"• Free Disk: {res['free_disk_gb']} GB")
+    lines.extend([
+        f"• Ready in downloads/ to push: {res['ready_to_push']}",
+        f"• Local History Backups: auto-synced",
+        f"• Free Disk: {res['free_disk_gb']} GB",
+    ])
 
     if res.get("fetcher_exit_code", 0) != 0 and res.get("fetcher_error"):
         lines.append(f"\n⚠️ Fetcher error:\n{res['fetcher_error']}")
@@ -106,6 +126,7 @@ def format_push_report(res: dict) -> str:
         f"• Failed: {res['failed']}",
         f"• Verified & Deleted Local Folders: {res['cleaned_folders']}",
         f"• Remaining Ready in downloads/: {res['remaining_ready']}",
+        f"• Permanent History & Backups: saved & auto-synced",
         f"• Free Disk: {res['free_disk_gb']} GB",
     ]
 
@@ -134,12 +155,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "📚 GUTEN_WORKFLOW Bot Ready\n\n"
         "Two-step workflow:\n"
-        "1. /run (or send 'run') — asks for your CSV file, checks download history, and downloads only new books.\n"
-        "2. /push (or send 'push') — shows how many books are ready (1 to N), asks how many to push, double-checks upload history, uploads with ₹49/₹59 pricing, and removes uploaded folders.\n\n"
-        "Separate permanent history commands (never deleted):\n"
-        "• /download_history — view download history (or /download_history export for CSV)\n"
-        "• /upload_history — view upload history (or /upload_history export for CSV)\n"
-        "• /status — overview of histories, ready books & disk space\n"
+        "1. /run (or 'run') — asks for your CSV file, checks BOTH download history & upload history, and downloads only new books.\n"
+        "2. /push (or 'push') — shows ready books (1 to N), double-checks upload history, pushes with ₹49/₹59 pricing, and removes only verified-uploaded local folders.\n\n"
+        "Permanent History & Safety Options (Day 1 to last — deletion blocked):\n"
+        "• /download_history — summary (options: export, search <word/id>, count)\n"
+        "• /upload_history — summary (options: export, export all, search <word/id>, count)\n"
+        "• /backup — sends both history CSVs + history_backup.db to Telegram\n"
+        "• /restore_history — upload a backup .csv or .db to merge missing records safely\n"
+        "• /status — full status dashboard\n"
         "• /cancel — cancel current step"
     )
 
@@ -148,13 +171,14 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not await check_auth(update):
         return
     context.user_data.clear()
-    await update.message.reply_text("❎ Cancelled. Send /run to download or /push to upload.")
+    await update.message.reply_text("❎ Cancelled. Send /run, /push, or /status.")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
     st = get_system_status()
+    backup_state = "synced (state/backups/)" if st["backup_ready"] else "run /backup to create"
     await update.message.reply_text(
         "📊 Pipeline Status\n"
         f"• Env: {st['environment']}\n"
@@ -162,6 +186,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"• Download History (permanent): {st['total_downloaded']} downloaded ({st['download_not_found']} not found)\n"
         f"• Upload History ({st['environment']}, permanent): {st['total_uploaded']} uploaded ({st['upload_failed']} failed)\n"
         f"• Ready in downloads/ to push: {st['ready_to_push']}\n"
+        f"• Safety Backups: {backup_state}\n"
         f"• Free Disk: {st['free_disk_gb']} GB"
     )
 
@@ -178,7 +203,7 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "📥 Send your .csv file now containing the books you want to download.\n\n"
         "Required headers: id,title,author,niche (provide either id or title).\n"
-        "I will check download history first and skip any pre-downloaded books.\n"
+        "Safety check: every row will be checked against BOTH download history AND upload history before downloading.\n"
         "Send /cancel to abort."
     )
 
@@ -223,8 +248,10 @@ async def cmd_push(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_download_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
-    args = [a.lower() for a in (context.args or [])]
-    if "export" in args or "csv" in args:
+    args = context.args or []
+    sub = args[0].lower() if args else ""
+
+    if sub in ("export", "csv", "all"):
         with tempfile.TemporaryDirectory(prefix="dl_hist_") as tmp:
             out_csv = Path(tmp) / "download_history.csv"
             rows = await asyncio.to_thread(export_history_table_csv, "download_history", out_csv)
@@ -235,13 +262,35 @@ async def cmd_download_history(update: Update, context: ContextTypes.DEFAULT_TYP
                 await update.message.reply_document(
                     document=fh,
                     filename="download_history.csv",
-                    caption=f"📥 Full permanent download history ({rows} record(s))",
+                    caption=f"📥 Full permanent download history from Day 1 ({rows} record(s))",
                 )
         return
 
+    if sub == "search":
+        query = " ".join(args[1:]).strip()
+        if not query:
+            await update.message.reply_text("Usage: /download_history search <book_id or title or niche>")
+            return
+        hits = await asyncio.to_thread(search_history, "download_history", query)
+        if not hits:
+            await update.message.reply_text(f"🔍 No matches in download history for '{query}'.")
+            return
+        lines = [f"🔍 Download History matches for '{query}' (showing up to {len(hits)}):"]
+        for bid, title, author, niche, status, ts in hits:
+            lines.append(f"  - [{bid}] {title} ({niche}) — {status} [{ts[:10]}]")
+        await update.message.reply_text("\n".join(lines))
+        return
+
     rep = await asyncio.to_thread(get_download_history_report)
+    if sub == "count":
+        await update.message.reply_text(
+            f"📥 Permanent Download Count: {rep['downloaded']} downloaded "
+            f"({rep['total_mb']} MB) | {rep['not_found']} not found | {rep['failed']} failed"
+        )
+        return
+
     lines = [
-        "📥 Download History (Permanent)",
+        "📥 Download History (Permanent — Day 1 to Present)",
         f"• Downloaded: {rep['downloaded']} ({rep['total_mb']} MB)",
         f"• Not Found: {rep['not_found']} | Failed: {rep['failed']}",
     ]
@@ -253,33 +302,72 @@ async def cmd_download_history(update: Update, context: ContextTypes.DEFAULT_TYP
         lines.append("\nLatest 10 Downloaded:")
         for bid, title, niche, src_csv, ts in rep["recent"]:
             lines.append(f"  - [{bid}] {title} ({niche}) [{ts[:10]}]")
-    lines.append("\nTip: send /download_history export to receive the full CSV.")
+    lines.append(
+        "\nOptions:\n"
+        "• /download_history export — full CSV from Day 1\n"
+        "• /download_history search <id or title> — check any book\n"
+        "• /download_history count — quick totals"
+    )
     await update.message.reply_text("\n".join(lines))
 
 
 async def cmd_upload_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
-    args = [a.lower() for a in (context.args or [])]
-    if "export" in args or "csv" in args:
+    args = context.args or []
+    sub = args[0].lower() if args else ""
+
+    if sub in ("export", "csv"):
+        all_envs = len(args) > 1 and args[1].lower() == "all"
         with tempfile.TemporaryDirectory(prefix="up_hist_") as tmp:
-            out_csv = Path(tmp) / "upload_history.csv"
-            rows = await asyncio.to_thread(export_history_table_csv, "upload_history", out_csv)
+            fname = "upload_history_all_envs.csv" if all_envs else "upload_history.csv"
+            out_csv = Path(tmp) / fname
+            rows = await asyncio.to_thread(
+                export_history_table_csv,
+                "upload_history",
+                out_csv,
+                all_envs=all_envs,
+            )
             if rows == 0:
                 await update.message.reply_text("📤 Upload history is empty (0 records).")
                 return
             with out_csv.open("rb") as fh:
                 await update.message.reply_document(
                     document=fh,
-                    filename="upload_history.csv",
-                    caption=f"📤 Full permanent upload history ({rows} record(s))",
+                    filename=fname,
+                    caption=f"📤 Full permanent upload history from Day 1 ({rows} record(s))",
                 )
         return
 
+    if sub == "search":
+        query = " ".join(args[1:]).strip()
+        if not query:
+            await update.message.reply_text("Usage: /upload_history search <book_id or title or niche>")
+            return
+        hits = await asyncio.to_thread(search_history, "upload_history", query)
+        if not hits:
+            await update.message.reply_text(f"🔍 No matches in upload history for '{query}'.")
+            return
+        lines = [f"🔍 Upload History matches for '{query}' (showing up to {len(hits)}):"]
+        for bid, title, niche, price, currency, rid, status, ts in hits:
+            p_str = f"{int(price)}" if price and float(price).is_integer() else f"{price}"
+            rid_part = f" -> {rid}" if rid else ""
+            lines.append(f"  - [{bid}] {title} ({niche}) — {currency} {p_str}{rid_part} ({status}) [{ts[:10]}]")
+        await update.message.reply_text("\n".join(lines))
+        return
+
     rep = await asyncio.to_thread(get_upload_history_report)
+    if sub == "count":
+        await update.message.reply_text(
+            f"📤 Permanent Upload Count ({rep['environment']}): {rep['uploaded']} uploaded "
+            f"| {rep['failed']} failed | All environments total: {rep['all_envs_uploaded']}"
+        )
+        return
+
     lines = [
-        f"📤 Upload History (Permanent — {rep['environment']})",
-        f"• Uploaded: {rep['uploaded']} | Failed: {rep['failed']}",
+        f"📤 Upload History (Permanent — Day 1 to Present | env: {rep['environment']})",
+        f"• Uploaded ({rep['environment']}): {rep['uploaded']} | Failed: {rep['failed']}",
+        f"• All Environments Total Uploaded: {rep['all_envs_uploaded']}",
     ]
     if rep["by_niche"]:
         lines.append("\nBy Niche:")
@@ -291,23 +379,98 @@ async def cmd_upload_history(update: Update, context: ContextTypes.DEFAULT_TYPE)
             p_str = f"{int(price)}" if price and float(price).is_integer() else f"{price}"
             rid_part = f" -> {rid}" if rid else ""
             lines.append(f"  - [{bid}] {title} ({niche}) — {currency} {p_str}{rid_part} [{ts[:10]}]")
-    lines.append("\nTip: send /upload_history export to receive the full CSV.")
+    lines.append(
+        "\nOptions:\n"
+        "• /upload_history export — full CSV from Day 1 (or 'export all')\n"
+        "• /upload_history search <id or title> — check any book\n"
+        "• /upload_history count — quick totals"
+    )
     await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    res = await asyncio.to_thread(sync_history_backups)
+    await update.message.reply_text(
+        "🛡️ Creating cloud safety backup of BOTH permanent histories...\n"
+        f"• Download history rows: {res['download_rows']}\n"
+        f"• Upload history rows (all envs): {res['upload_rows']}\n"
+        "Sending all 3 backup files here so Telegram keeps an off-device copy:"
+    )
+    for path_key, label in (
+        ("download_csv", f"📥 Permanent Download History ({res['download_rows']} rows)"),
+        ("upload_csv", f"📤 Permanent Upload History ({res['upload_rows']} rows)"),
+        ("db_backup", "🗄️ Full SQLite History Database Backup"),
+    ):
+        p: Path = res[path_key]
+        if p.exists():
+            with p.open("rb") as fh:
+                await update.message.reply_document(document=fh, filename=p.name, caption=label)
+
+
+async def cmd_restore_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    if JOB_LOCK.locked():
+        await update.message.reply_text("⏳ Another job is running. Wait until it finishes before restoring.")
+        return
+    context.user_data.clear()
+    context.user_data["state"] = "awaiting_restore"
+    await update.message.reply_text(
+        "♻️ Send a previously exported history backup file now:\n"
+        "• history_backup.db (restores BOTH download & upload histories), OR\n"
+        "• download_history.csv / download_history_backup.csv, OR\n"
+        "• upload_history.csv / upload_history_backup.csv\n\n"
+        "Safe merge mode: only missing records are added; existing history is NEVER overwritten or deleted.\n"
+        "Send /cancel to abort."
+    )
 
 
 # --- Document & Text Handlers ---
 
-async def handle_csv_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
 
     state = context.user_data.get("state")
-    if state != "awaiting_csv":
-        await update.message.reply_text("Send /run first, then upload your .csv file to start downloading.")
+    doc = update.message.document
+    filename = (doc.file_name or "file").strip()
+
+    if state == "awaiting_restore":
+        if not filename.lower().endswith((".csv", ".db")):
+            await update.message.reply_text("⚠️ Send a .csv or .db history backup file (or /cancel).")
+            return
+        if JOB_LOCK.locked():
+            await update.message.reply_text("⏳ Another job is running. Please wait.")
+            return
+        context.user_data.clear()
+        async with JOB_LOCK:
+            try:
+                with tempfile.TemporaryDirectory(prefix="tg_restore_") as tmp:
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+                    local_file = Path(tmp) / safe_name
+                    tg_file = await doc.get_file()
+                    await tg_file.download_to_drive(custom_path=str(local_file))
+                    res = await asyncio.to_thread(restore_history_from_file, local_file)
+                await update.message.reply_text(
+                    "✅ History Safely Restored (Merge-Only)\n"
+                    f"• Source: {res['source_type']}\n"
+                    f"• Download history rows added: {res['download_records_added']}\n"
+                    f"• Upload history rows added: {res['upload_records_added']}\n"
+                    "• Existing records untouched & local backups refreshed."
+                )
+            except Exception as e:
+                logger.exception("Restore failed")
+                await update.message.reply_text(f"❌ Restore failed: {e}")
         return
 
-    doc = update.message.document
-    filename = (doc.file_name or "books.csv").strip()
+    if state != "awaiting_csv":
+        await update.message.reply_text(
+            "Send /run first to upload a download CSV, or /restore_history to restore a history backup."
+        )
+        return
+
     if not filename.lower().endswith(".csv"):
         await update.message.reply_text("⚠️ Please send a valid .csv file (or send /cancel).")
         return
@@ -321,7 +484,7 @@ async def handle_csv_document(update: Update, context: ContextTypes.DEFAULT_TYPE
     async with JOB_LOCK:
         await update.message.reply_text(
             f"🚀 Received '{filename}'.\n"
-            "Checking download history and scraping only new books (not pushing yet)..."
+            "Checking BOTH download history AND upload history, then scraping only new books..."
         )
         try:
             with tempfile.TemporaryDirectory(prefix="tg_csv_") as tmp:
@@ -343,12 +506,14 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     text = (update.message.text or "").strip()
     lower = text.lower()
 
-    # Allow natural word triggers without slash
     if lower == "run":
         await cmd_run(update, context)
         return
     if lower == "push":
         await cmd_push(update, context)
+        return
+    if lower == "backup":
+        await cmd_backup(update, context)
         return
     if lower in ("cancel", "stop"):
         await cmd_cancel(update, context)
@@ -358,7 +523,13 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if state == "awaiting_csv":
         await update.message.reply_text(
-            "📎 Waiting for a .csv file attachment. Upload your CSV document here, or send /cancel."
+            "📎 Waiting for your .csv file attachment. Upload your CSV document here, or send /cancel."
+        )
+        return
+
+    if state == "awaiting_restore":
+        await update.message.reply_text(
+            "📎 Waiting for a .csv or .db backup file to merge-restore. Upload it here, or send /cancel."
         )
         return
 
@@ -400,7 +571,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             await update.message.reply_text(
                 f"🚀 Pushing {count} book(s){price_note}...\n"
                 "Double-checking upload history for duplicates, uploading to web app, "
-                "and cleaning verified-uploaded local folders."
+                "cleaning verified-uploaded local folders, and syncing backups."
             )
             try:
                 res = await asyncio.to_thread(run_push, count=count, fixed_price=fixed_price)
@@ -411,8 +582,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     await update.message.reply_text(
-        "Use /run to download books from a CSV, /push to upload downloaded books, "
-        "/download_history, /upload_history, or /status."
+        "Use /run (download CSV), /push (upload books), /download_history, /upload_history, /backup, /restore_history, or /status."
     )
 
 
@@ -427,9 +597,11 @@ def main():
     app.add_handler(CommandHandler("push", cmd_push))
     app.add_handler(CommandHandler(["download_history", "dlhistory"], cmd_download_history))
     app.add_handler(CommandHandler(["upload_history", "uphistory"], cmd_upload_history))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("restore_history", cmd_restore_history))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_csv_document))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
 
     logger.info("Telegram bot polling started...")
