@@ -1,0 +1,8 @@
+.env
+downloads/
+mock_webapp_store/
+*.log
+state/pg_catalog.csv.gz
+state/history_export.csv
+__pycache__/
+*.pyc
