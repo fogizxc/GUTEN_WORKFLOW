@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-Web App Publisher & Upload History Manager.
+Web App Publisher & Permanent Upload History Manager.
 
-Reads downloaded book packages, attaches calculated pricing, strips optional
-Project Gutenberg trademark boilerplate from store metadata, sends multipart
-POST (metadata JSON + cover image + book.epub) to WEBAPP_API_URL, records
-every upload in state/history.db (upload_history table), and automatically
-deletes the local book folder after a confirmed upload (default: enabled).
+- Scans downloads/ for ready-to-push book folders and filters against upload_history.
+- Performs a double duplicate check (once when listing ready books, and a second live
+  SQLite check right before every HTTP POST) plus Idempotency-Key header.
+- Records every upload permanently in state/history.db (upload_history table).
+- After upload, re-verifies status='uploaded' in upload_history before deleting the
+  book's local folder from downloads/. History tables are NEVER deleted.
 """
 
 import argparse
+import csv
 import json
 import mimetypes
 import os
@@ -26,6 +28,9 @@ from pricing import calculate_pricing
 
 load_dotenv()
 
+DEFAULT_DB = Path("state/history.db")
+DEFAULT_DOWNLOADS = Path("downloads")
+
 PG_TRADEMARK_RE = re.compile(
     r"(sourced from\s+)?project\s+gutenberg(?:\s+public\s+domain\s+collection)?",
     re.IGNORECASE,
@@ -36,7 +41,7 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def init_upload_db(db_path: Path = Path("state/history.db")) -> sqlite3.Connection:
+def init_history_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.execute("""
@@ -76,9 +81,26 @@ def init_upload_db(db_path: Path = Path("state/history.db")) -> sqlite3.Connecti
             PRIMARY KEY (book_id, environment)
         )
     """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dl_status ON download_history(status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_upload_env_status ON upload_history(environment, status)")
     conn.commit()
     return conn
+
+
+# Keep alias for backwards compatibility
+init_upload_db = init_history_db
+
+
+def is_book_uploaded(conn: sqlite3.Connection, book_id: str, environment: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM upload_history
+        WHERE book_id = ? AND environment = ? AND status = 'uploaded'
+        LIMIT 1
+        """,
+        (str(book_id), environment),
+    ).fetchone()
+    return row is not None
 
 
 def sanitize_metadata_for_store(meta: dict) -> dict:
@@ -100,29 +122,93 @@ def sanitize_metadata_for_store(meta: dict) -> dict:
     return clean
 
 
-def get_pending_upload_rows(
-    conn: sqlite3.Connection,
-    environment: str,
-    limit: int | None = None,
-) -> list[dict]:
-    sql = """
-        SELECT d.book_id, d.title, d.niche, d.folder_path
-        FROM download_history d
-        LEFT JOIN upload_history u
-            ON u.book_id = d.book_id AND u.environment = ?
-        WHERE d.status = 'downloaded'
-          AND (u.status IS NULL OR u.status != 'uploaded')
-        ORDER BY d.updated_at ASC
+def scan_downloaded_books(
+    db_path: Path = DEFAULT_DB,
+    downloads_dir: Path = DEFAULT_DOWNLOADS,
+    environment: str | None = None,
+) -> tuple[list[dict], list[dict]]:
     """
-    params: list = [environment]
-    if limit is not None:
-        sql += " LIMIT ?"
-        params.append(limit)
-    rows = conn.execute(sql, params).fetchall()
-    return [
-        {"book_id": r[0], "title": r[1], "niche": r[2], "folder_path": r[3]}
-        for r in rows
-    ]
+    Scans physical book folders inside downloads/<niche>/<book_folder>/.
+    Returns:
+      - ready_books: folders NOT yet uploaded in upload_history for `environment`
+      - already_uploaded_folders: folders confirmed as uploaded in upload_history
+    """
+    load_dotenv(override=True)
+    env = (environment or os.getenv("APP_ENV", "mock")).strip().lower()
+    conn = init_history_db(db_path)
+
+    uploaded_ids = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT book_id FROM upload_history WHERE environment = ? AND status = 'uploaded'",
+            (env,),
+        ).fetchall()
+    }
+    conn.close()
+
+    ready_books: list[dict] = []
+    already_uploaded: list[dict] = []
+    seen_ids: set[str] = set()
+
+    if downloads_dir.exists():
+        meta_files = sorted(
+            downloads_dir.glob("*/*/metadata.json"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        for meta_file in meta_files:
+            folder = meta_file.parent
+            epub_file = folder / "book.epub"
+            if not epub_file.exists():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+
+            book_id = str(meta.get("gutenberg_id") or "").strip()
+            if not book_id or book_id in seen_ids:
+                continue
+            seen_ids.add(book_id)
+
+            entry = {
+                "book_id": book_id,
+                "title": meta.get("title") or f"Book {book_id}",
+                "niche": meta.get("niche") or folder.parent.name,
+                "folder_path": folder,
+            }
+            if book_id in uploaded_ids:
+                already_uploaded.append(entry)
+            else:
+                ready_books.append(entry)
+
+    return ready_books, already_uploaded
+
+
+def delete_folder_if_verified_uploaded(
+    conn: sqlite3.Connection,
+    book_id: str,
+    environment: str,
+    folder: Path,
+) -> bool:
+    """
+    Deletes a local book folder ONLY AFTER confirming in upload_history
+    that (book_id, environment) has status='uploaded'.
+    NEVER touches download_history or upload_history records.
+    """
+    if not is_book_uploaded(conn, book_id, environment):
+        return False
+    if not folder.exists() or not folder.is_dir():
+        return False
+
+    parent_niche_dir = folder.parent
+    shutil.rmtree(folder, ignore_errors=True)
+    if parent_niche_dir.exists() and parent_niche_dir.is_dir():
+        if not any(parent_niche_dir.iterdir()):
+            try:
+                parent_niche_dir.rmdir()
+            except OSError:
+                pass
+    return True
 
 
 def record_upload(
@@ -159,7 +245,7 @@ def record_upload(
             uploaded_at = excluded.uploaded_at
         """,
         (
-            book_id,
+            str(book_id),
             environment,
             title,
             niche,
@@ -177,15 +263,16 @@ def record_upload(
     conn.commit()
 
 
-def upload_pending_books(
-    db_path: Path = Path("state/history.db"),
+def push_downloaded_books(
+    count: int | None = None,
+    db_path: Path = DEFAULT_DB,
+    downloads_dir: Path = DEFAULT_DOWNLOADS,
     api_url: str | None = None,
     api_key: str | None = None,
     environment: str | None = None,
     fixed_price: float | None = None,
     strip_trademark: bool | None = None,
     auto_delete_local: bool | None = None,
-    limit: int | None = None,
 ) -> dict:
     load_dotenv(override=True)
     endpoint = (api_url or os.getenv("WEBAPP_API_URL", "")).strip()
@@ -200,43 +287,67 @@ def upload_pending_books(
     if not endpoint:
         raise ValueError("WEBAPP_API_URL is not configured in .env")
 
-    conn = init_upload_db(db_path)
-    pending = get_pending_upload_rows(conn, environment=env, limit=limit)
+    # Duplicate Check #1: Scan downloads/ and separate books already in upload_history
+    ready_books, already_uploaded_on_disk = scan_downloaded_books(
+        db_path=db_path,
+        downloads_dir=downloads_dir,
+        environment=env,
+    )
+
+    conn = init_history_db(db_path)
+
+    # Clean up any leftover local folders that are already verified in upload_history
+    pre_cleaned = 0
+    if auto_delete_local:
+        for dup in already_uploaded_on_disk:
+            if delete_folder_if_verified_uploaded(conn, dup["book_id"], env, dup["folder_path"]):
+                pre_cleaned += 1
+
+    target_batch = ready_books if count is None else ready_books[:count]
 
     summary = {
         "environment": env,
         "endpoint": endpoint,
-        "queued": len(pending),
+        "available_before": len(ready_books),
+        "requested": len(target_batch),
         "uploaded": 0,
+        "skipped_duplicates": len(already_uploaded_on_disk),
         "failed": 0,
-        "missing_local_files": 0,
-        "cleaned_folders": 0,
+        "cleaned_folders": pre_cleaned,
+        "remaining_ready": max(0, len(ready_books) - len(target_batch)),
         "items": [],
         "errors": [],
     }
 
-    if not pending:
+    if not target_batch:
         conn.close()
         return summary
 
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     with httpx.Client(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
-        for row in pending:
-            book_id = row["book_id"]
-            folder = Path(row["folder_path"]) if row["folder_path"] else None
-            meta_file = folder / "metadata.json" if folder else None
-            epub_file = folder / "book.epub" if folder else None
+        for entry in target_batch:
+            book_id = entry["book_id"]
+            folder: Path = entry["folder_path"]
+            meta_file = folder / "metadata.json"
+            epub_file = folder / "book.epub"
 
-            if not folder or not meta_file.exists() or not epub_file.exists():
-                summary["missing_local_files"] += 1
-                summary["errors"].append(f"ID {book_id}: local folder/files missing on disk")
+            # Duplicate Check #2: Live SQLite check right before uploading this exact book
+            if is_book_uploaded(conn, book_id, env):
+                summary["skipped_duplicates"] += 1
+                if auto_delete_local:
+                    if delete_folder_if_verified_uploaded(conn, book_id, env, folder):
+                        summary["cleaned_folders"] += 1
+                continue
+
+            if not meta_file.exists() or not epub_file.exists():
+                summary["failed"] += 1
+                summary["errors"].append(f"ID {book_id}: local folder files missing")
                 continue
 
             raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
             pricing = calculate_pricing(raw_meta, fixed_price=fixed_price)
             raw_meta["pricing"] = pricing
-
             meta_file.write_text(json.dumps(raw_meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
             outbound_meta = sanitize_metadata_for_store(raw_meta) if strip_trademark else raw_meta
@@ -253,9 +364,7 @@ def upload_pending_books(
             try:
                 epub_fh = epub_file.open("rb")
                 file_handles.append(epub_fh)
-                files = {
-                    "epub": (epub_file.name, epub_fh, "application/epub+zip"),
-                }
+                files = {"epub": (epub_file.name, epub_fh, "application/epub+zip")}
                 if cover_file:
                     cover_fh = cover_file.open("rb")
                     file_handles.append(cover_fh)
@@ -286,8 +395,8 @@ def upload_pending_books(
                         conn=conn,
                         book_id=book_id,
                         environment=env,
-                        title=raw_meta.get("title", row["title"]),
-                        niche=raw_meta.get("niche", row["niche"]),
+                        title=raw_meta.get("title", entry["title"]),
+                        niche=raw_meta.get("niche", entry["niche"]),
                         pricing=pricing,
                         endpoint=endpoint,
                         status="uploaded",
@@ -297,25 +406,24 @@ def upload_pending_books(
                     summary["uploaded"] += 1
                     summary["items"].append({
                         "book_id": book_id,
-                        "title": raw_meta.get("title", row["title"]),
-                        "niche": raw_meta.get("niche", row["niche"]),
+                        "title": raw_meta.get("title", entry["title"]),
+                        "niche": raw_meta.get("niche", entry["niche"]),
                         "price": pricing["formatted_price"],
                         "remote_book_id": remote_id,
                     })
 
-                    if auto_delete_local and folder.exists():
-                        shutil.rmtree(folder, ignore_errors=True)
-                        if folder.parent.exists() and not any(folder.parent.iterdir()):
-                            folder.parent.rmdir()
-                        summary["cleaned_folders"] += 1
+                    # Delete local book folder ONLY after confirming upload_history record
+                    if auto_delete_local:
+                        if delete_folder_if_verified_uploaded(conn, book_id, env, folder):
+                            summary["cleaned_folders"] += 1
                 else:
                     err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
                     record_upload(
                         conn=conn,
                         book_id=book_id,
                         environment=env,
-                        title=raw_meta.get("title", row["title"]),
-                        niche=raw_meta.get("niche", row["niche"]),
+                        title=raw_meta.get("title", entry["title"]),
+                        niche=raw_meta.get("niche", entry["niche"]),
                         pricing=pricing,
                         endpoint=endpoint,
                         status="failed",
@@ -330,8 +438,8 @@ def upload_pending_books(
                     conn=conn,
                     book_id=book_id,
                     environment=env,
-                    title=raw_meta.get("title", row["title"]),
-                    niche=raw_meta.get("niche", row["niche"]),
+                    title=raw_meta.get("title", entry["title"]),
+                    niche=raw_meta.get("niche", entry["niche"]),
                     pricing=pricing,
                     endpoint=endpoint,
                     status="failed",
@@ -348,16 +456,152 @@ def upload_pending_books(
                         pass
 
     conn.close()
+
+    # Recount remaining ready books on disk after push
+    still_ready, _ = scan_downloaded_books(db_path=db_path, downloads_dir=downloads_dir, environment=env)
+    summary["remaining_ready"] = len(still_ready)
     return summary
 
 
+# --- Separate Permanent History Queries & Exports ---
+
+def get_download_history_report(db_path: Path = DEFAULT_DB, recent_limit: int = 10) -> dict:
+    conn = init_history_db(db_path)
+    totals = {}
+    total_bytes = 0
+    for status, cnt, bsz in conn.execute(
+        "SELECT status, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM download_history GROUP BY status"
+    ).fetchall():
+        totals[status] = cnt
+        if status == "downloaded":
+            total_bytes = bsz
+
+    by_niche = conn.execute(
+        """
+        SELECT niche, COUNT(*)
+        FROM download_history
+        WHERE status = 'downloaded'
+        GROUP BY niche
+        ORDER BY COUNT(*) DESC
+        """
+    ).fetchall()
+
+    recent = conn.execute(
+        """
+        SELECT book_id, title, niche, source_csv, updated_at
+        FROM download_history
+        WHERE status = 'downloaded'
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (recent_limit,),
+    ).fetchall()
+    conn.close()
+
+    return {
+        "downloaded": totals.get("downloaded", 0),
+        "not_found": totals.get("not_found", 0),
+        "failed": totals.get("failed", 0),
+        "total_mb": round(total_bytes / (1024 ** 2), 2),
+        "by_niche": by_niche,
+        "recent": recent,
+    }
+
+
+def get_upload_history_report(
+    db_path: Path = DEFAULT_DB,
+    environment: str | None = None,
+    recent_limit: int = 10,
+) -> dict:
+    load_dotenv(override=True)
+    env = (environment or os.getenv("APP_ENV", "mock")).strip().lower()
+    conn = init_history_db(db_path)
+
+    totals = {}
+    for status, cnt in conn.execute(
+        "SELECT status, COUNT(*) FROM upload_history WHERE environment = ? GROUP BY status",
+        (env,),
+    ).fetchall():
+        totals[status] = cnt
+
+    by_niche = conn.execute(
+        """
+        SELECT niche, COUNT(*)
+        FROM upload_history
+        WHERE environment = ? AND status = 'uploaded'
+        GROUP BY niche
+        ORDER BY COUNT(*) DESC
+        """,
+        (env,),
+    ).fetchall()
+
+    recent = conn.execute(
+        """
+        SELECT book_id, title, niche, price, currency, remote_book_id, uploaded_at
+        FROM upload_history
+        WHERE environment = ? AND status = 'uploaded'
+        ORDER BY uploaded_at DESC
+        LIMIT ?
+        """,
+        (env, recent_limit),
+    ).fetchall()
+    conn.close()
+
+    return {
+        "environment": env,
+        "uploaded": totals.get("uploaded", 0),
+        "failed": totals.get("failed", 0),
+        "by_niche": by_niche,
+        "recent": recent,
+    }
+
+
+def export_history_table_csv(
+    table: str,
+    out_path: Path,
+    db_path: Path = DEFAULT_DB,
+    environment: str | None = None,
+) -> int:
+    conn = init_history_db(db_path)
+    if table == "download_history":
+        headers = [
+            "book_id", "title", "author", "niche", "size_bytes", "word_count",
+            "has_cover", "has_description", "has_author_bio", "status", "source_csv", "updated_at",
+        ]
+        rows = conn.execute(
+            f"SELECT {', '.join(headers)} FROM download_history ORDER BY updated_at DESC"
+        ).fetchall()
+    elif table == "upload_history":
+        load_dotenv(override=True)
+        env = (environment or os.getenv("APP_ENV", "mock")).strip().lower()
+        headers = [
+            "book_id", "environment", "title", "niche", "price", "compare_at_price",
+            "currency", "remote_book_id", "endpoint", "http_status", "status", "error_message", "uploaded_at",
+        ]
+        rows = conn.execute(
+            f"SELECT {', '.join(headers)} FROM upload_history WHERE environment = ? ORDER BY uploaded_at DESC",
+            (env,),
+        ).fetchall()
+    else:
+        conn.close()
+        raise ValueError(f"Unknown history table: {table}")
+
+    conn.close()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        writer.writerows(rows)
+    return len(rows)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Upload pending downloaded books to configured web app.")
-    parser.add_argument("--limit", type=int, default=None)
+    parser = argparse.ArgumentParser(description="Push downloaded books to web app with double duplicate check.")
+    parser.add_argument("--count", type=int, default=None, help="Number of ready books to push (default: all ready)")
     parser.add_argument("--price", type=float, default=None, help="Optional fixed price override")
     args = parser.parse_args()
 
-    res = upload_pending_books(limit=args.limit, fixed_price=args.price)
+    res = push_downloaded_books(count=args.count, fixed_price=args.price)
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 

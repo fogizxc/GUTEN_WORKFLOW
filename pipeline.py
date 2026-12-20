@@ -1,52 +1,76 @@
 #!/usr/bin/env python3
 """
-End-to-End Orchestrator:
-  1. Ensures books.csv has enough pending books (auto-tops up via make_csv.py).
-  2. Runs fetcher.py to download & package books (EPUB + cover + metadata + bio).
-  3. Runs publisher.py to attach pricing and push books to your web app API.
-  4. Tracks both download and upload history in state/history.db.
+Decoupled Workflow Orchestrator:
+  - run_download_from_csv(csv_path): checks download_history and downloads ONLY new books.
+  - get_push_inventory(): counts ready books in downloads/ not yet in upload_history.
+  - run_push(count, fixed_price): double-checks upload_history, pushes books with pricing,
+    logs permanently in upload_history, and deletes only verified-uploaded local folders.
 """
 
 import argparse
 import csv
 import json
 import os
+import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from make_csv import append_books_to_csv
-from publisher import init_upload_db, upload_pending_books
+from publisher import (
+    DEFAULT_DB,
+    DEFAULT_DOWNLOADS,
+    init_history_db,
+    push_downloaded_books,
+    scan_downloaded_books,
+)
 
-BOOKS_CSV = Path("books.csv")
-DB_PATH = Path("state/history.db")
+DB_PATH = DEFAULT_DB
+DOWNLOADS_DIR = DEFAULT_DOWNLOADS
 
 
-def count_csv_rows(csv_path: Path = BOOKS_CSV, niche: str | None = None) -> int:
+def count_csv_rows(csv_path: Path) -> int:
     if not csv_path.exists():
         return 0
     total = 0
     with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
-            if not (r.get("id") or r.get("title")):
-                continue
-            if niche and (r.get("niche") or "").strip().lower() != niche.lower():
-                continue
-            total += 1
+            if any((v or "").strip() for v in r.values()):
+                total += 1
     return total
+
+
+def get_push_inventory() -> dict:
+    load_dotenv(override=True)
+    env = os.getenv("APP_ENV", "mock").strip().lower()
+    ready, already_uploaded = scan_downloaded_books(
+        db_path=DB_PATH,
+        downloads_dir=DOWNLOADS_DIR,
+        environment=env,
+    )
+    by_niche: dict[str, int] = {}
+    for b in ready:
+        by_niche[b["niche"]] = by_niche.get(b["niche"], 0) + 1
+    return {
+        "environment": env,
+        "ready_count": len(ready),
+        "already_uploaded_on_disk": len(already_uploaded),
+        "by_niche": sorted(by_niche.items(), key=lambda x: (-x[1], x[0])),
+    }
 
 
 def get_system_status() -> dict:
     load_dotenv(override=True)
     env = os.getenv("APP_ENV", "mock").strip().lower()
-    conn = init_upload_db(DB_PATH)
+    conn = init_history_db(DB_PATH)
 
     downloaded = conn.execute(
         "SELECT COUNT(*) FROM download_history WHERE status = 'downloaded'"
+    ).fetchone()[0]
+    dl_not_found = conn.execute(
+        "SELECT COUNT(*) FROM download_history WHERE status = 'not_found'"
     ).fetchone()[0]
     uploaded = conn.execute(
         "SELECT COUNT(*) FROM upload_history WHERE environment = ? AND status = 'uploaded'",
@@ -56,108 +80,125 @@ def get_system_status() -> dict:
         "SELECT COUNT(*) FROM upload_history WHERE environment = ? AND status = 'failed'",
         (env,),
     ).fetchone()[0]
-    pending_upload = conn.execute(
-        """
-        SELECT COUNT(*)
-        FROM download_history d
-        LEFT JOIN upload_history u
-            ON u.book_id = d.book_id AND u.environment = ?
-        WHERE d.status = 'downloaded' AND (u.status IS NULL OR u.status != 'uploaded')
-        """,
-        (env,),
-    ).fetchone()[0]
     conn.close()
 
+    inv = get_push_inventory()
     free_gb = shutil.disk_usage(Path(".")).free / (1024 ** 3)
     return {
         "environment": env,
         "webapp_api_url": os.getenv("WEBAPP_API_URL", "(not set)"),
-        "queued_in_csv": count_csv_rows(BOOKS_CSV),
         "total_downloaded": downloaded,
+        "download_not_found": dl_not_found,
         "total_uploaded": uploaded,
-        "pending_upload": pending_upload,
         "upload_failed": upload_failed,
+        "ready_to_push": inv["ready_count"],
         "free_disk_gb": round(free_gb, 2),
     }
 
 
-def run_end_to_end(
-    count: int,
-    niche: str | None = None,
-    fixed_price: float | None = None,
-    auto_topup: bool = True,
-) -> dict:
-    if not (1 <= count <= 10_000):
-        raise ValueError("Book count must be between 1 and 10,000.")
+def run_download_from_csv(csv_path: Path, limit: int = 10_000) -> dict:
+    """Downloads books from a user-supplied CSV, skipping anything already in download_history."""
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
     load_dotenv(override=True)
     fetch_mode = os.getenv("FETCH_MODE", "rsync").strip().lower()
     web_enrich = os.getenv("WEB_ENRICH", "true").strip().lower() == "true"
 
-    # Step 1: Ensure books.csv has enough queued books
-    queued_before = count_csv_rows(BOOKS_CSV, niche=niche)
-    topped_up = 0
-    if auto_topup and queued_before < count:
-        needed = count - queued_before
-        topped_up = append_books_to_csv(total=needed, out_csv=BOOKS_CSV, niche=niche)
+    csv_rows = count_csv_rows(csv_path)
 
-    # Snapshot downloaded count before fetch
-    conn = init_upload_db(DB_PATH)
+    conn = init_history_db(DB_PATH)
     dl_before = conn.execute(
         "SELECT COUNT(*) FROM download_history WHERE status = 'downloaded'"
     ).fetchone()[0]
     conn.close()
 
-    # Step 2: Run fetcher.py for exact requested count
     cmd = [
         sys.executable,
         "fetcher.py",
-        "--csv", str(BOOKS_CSV),
-        "--limit", str(count),
+        "--csv", str(csv_path),
+        "--limit", str(max(1, min(limit, 10_000))),
         "--mode", fetch_mode,
+        "--keep-csv",
     ]
     if not web_enrich:
         cmd.append("--no-web-enrich")
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
+    stdout = proc.stdout or ""
+    stderr = (proc.stderr or "").strip()
 
-    conn = init_upload_db(DB_PATH)
+    conn = init_history_db(DB_PATH)
     dl_after = conn.execute(
         "SELECT COUNT(*) FROM download_history WHERE status = 'downloaded'"
     ).fetchone()[0]
     conn.close()
+
     newly_downloaded = max(0, dl_after - dl_before)
 
-    # Step 3: Price & upload newly downloaded (plus any pending) books to web app
-    upload_result = upload_pending_books(
-        db_path=DB_PATH,
-        fixed_price=fixed_price,
-        limit=count,
-    )
+    # Extract summary counts reported by fetcher.py
+    def _extract(pattern: str) -> int:
+        m = re.search(pattern, stdout)
+        return int(m.group(1)) if m else 0
 
+    resolved_ids = _extract(r"Resolved unique IDs:\s*(\d+)")
+    unmatched = _extract(r"unmatched rows kept in CSV:\s*(\d+)")
+    skipped_history = _extract(r"Already in history\s*:\s*(\d+)")
+    unavailable = _extract(r"Unavailable(?:/Failed)?:\s*(\d+)")
+
+    inv = get_push_inventory()
     free_gb = round(shutil.disk_usage(Path(".")).free / (1024 ** 3), 2)
+
     return {
-        "requested": count,
-        "niche": niche or "mixed",
-        "auto_topped_up_csv": topped_up,
-        "fetcher_exit_code": proc.returncode,
+        "csv_name": csv_path.name,
+        "csv_rows": csv_rows,
+        "resolved_ids": resolved_ids,
+        "unmatched": unmatched,
+        "skipped_download_history": skipped_history,
         "newly_downloaded": newly_downloaded,
-        "upload": upload_result,
-        "remaining_in_csv": count_csv_rows(BOOKS_CSV),
+        "unavailable": unavailable,
+        "ready_to_push": inv["ready_count"],
+        "fetcher_exit_code": proc.returncode,
+        "fetcher_error": stderr[-400:],
         "free_disk_gb": free_gb,
-        "fetcher_tail": "\n".join(proc.stdout.splitlines()[-8:]),
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run the full download -> price -> upload pipeline.")
-    parser.add_argument("--count", type=int, required=True, help="Number of books (1-10000)")
-    parser.add_argument("--niche", default=None, help="Optional single niche (e.g. horror_gothic)")
-    parser.add_argument("--price", type=float, default=None, help="Optional fixed price override")
-    args = parser.parse_args()
+def run_push(count: int, fixed_price: float | None = None) -> dict:
+    """Pushes `count` downloaded books to the web app after double-checking upload_history."""
+    if count < 1:
+        raise ValueError("Push count must be at least 1.")
+    res = push_downloaded_books(
+        count=count,
+        db_path=DB_PATH,
+        downloads_dir=DOWNLOADS_DIR,
+        fixed_price=fixed_price,
+    )
+    res["free_disk_gb"] = round(shutil.disk_usage(Path(".")).free / (1024 ** 3), 2)
+    return res
 
-    result = run_end_to_end(count=args.count, niche=args.niche, fixed_price=args.price)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+def main():
+    parser = argparse.ArgumentParser(description="Decoupled Download & Push Pipeline CLI.")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_dl = sub.add_parser("download", help="Download new books from a CSV file")
+    p_dl.add_argument("--csv", type=Path, required=True)
+    p_dl.add_argument("--limit", type=int, default=10_000)
+
+    p_push = sub.add_parser("push", help="Push downloaded books to web app")
+    p_push.add_argument("--count", type=int, required=True)
+    p_push.add_argument("--price", type=float, default=None)
+
+    sub.add_parser("status", help="Show system status")
+
+    args = parser.parse_args()
+    if args.action == "download":
+        print(json.dumps(run_download_from_csv(args.csv, limit=args.limit), indent=2, ensure_ascii=False))
+    elif args.action == "push":
+        print(json.dumps(run_push(count=args.count, fixed_price=args.price), indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(get_system_status(), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
