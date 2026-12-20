@@ -6,3 +6,5 @@ state/pg_catalog.csv.gz
 state/history_export.csv
 __pycache__/
 *.pyc
+state/
+*test*.csv
