@@ -4,8 +4,9 @@ Web App Publisher & Upload History Manager.
 
 Reads downloaded book packages, attaches calculated pricing, strips optional
 Project Gutenberg trademark boilerplate from store metadata, sends multipart
-POST (metadata JSON + cover image + book.epub) to WEBAPP_API_URL, and records
-every upload in state/history.db (upload_history table).
+POST (metadata JSON + cover image + book.epub) to WEBAPP_API_URL, records
+every upload in state/history.db (upload_history table), and automatically
+deletes the local book folder after a confirmed upload (default: enabled).
 """
 
 import argparse
@@ -194,7 +195,7 @@ def upload_pending_books(
     if strip_trademark is None:
         strip_trademark = os.getenv("STRIP_PG_TRADEMARK", "true").lower() == "true"
     if auto_delete_local is None:
-        auto_delete_local = os.getenv("AUTO_DELETE_AFTER_UPLOAD", "false").lower() == "true"
+        auto_delete_local = os.getenv("AUTO_DELETE_AFTER_UPLOAD", "true").lower() == "true"
 
     if not endpoint:
         raise ValueError("WEBAPP_API_URL is not configured in .env")
@@ -236,7 +237,6 @@ def upload_pending_books(
             pricing = calculate_pricing(raw_meta, fixed_price=fixed_price)
             raw_meta["pricing"] = pricing
 
-            # Persist pricing inside local metadata.json as well
             meta_file.write_text(json.dumps(raw_meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
             outbound_meta = sanitize_metadata_for_store(raw_meta) if strip_trademark else raw_meta
@@ -305,7 +305,6 @@ def upload_pending_books(
 
                     if auto_delete_local and folder.exists():
                         shutil.rmtree(folder, ignore_errors=True)
-                        # Remove empty parent niche folder if no books remain inside it
                         if folder.parent.exists() and not any(folder.parent.iterdir()):
                             folder.parent.rmdir()
                         summary["cleaned_folders"] += 1
@@ -352,47 +351,11 @@ def upload_pending_books(
     return summary
 
 
-def cleanup_uploaded_local_files(
-    db_path: Path = Path("state/history.db"),
-    environment: str | None = None,
-) -> int:
-    load_dotenv(override=True)
-    env = (environment or os.getenv("APP_ENV", "mock")).strip().lower()
-    conn = init_upload_db(db_path)
-    rows = conn.execute(
-        """
-        SELECT d.folder_path
-        FROM download_history d
-        JOIN upload_history u
-            ON u.book_id = d.book_id AND u.environment = ?
-        WHERE u.status = 'uploaded' AND d.folder_path != ''
-        """,
-        (env,),
-    ).fetchall()
-    conn.close()
-
-    removed = 0
-    for (folder_str,) in rows:
-        folder = Path(folder_str)
-        if folder.exists() and folder.is_dir():
-            shutil.rmtree(folder, ignore_errors=True)
-            removed += 1
-            if folder.parent.exists() and not any(folder.parent.iterdir()):
-                folder.parent.rmdir()
-    return removed
-
-
 def main():
     parser = argparse.ArgumentParser(description="Upload pending downloaded books to configured web app.")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--price", type=float, default=None, help="Optional fixed price override")
-    parser.add_argument("--cleanup", action="store_true", help="Delete local folders already uploaded")
     args = parser.parse_args()
-
-    if args.cleanup:
-        removed = cleanup_uploaded_local_files()
-        print(f"Removed {removed} already-uploaded local book folder(s).")
-        return
 
     res = upload_pending_books(limit=args.limit, fixed_price=args.price)
     print(json.dumps(res, indent=2, ensure_ascii=False))

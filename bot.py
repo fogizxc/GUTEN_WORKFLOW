@@ -2,13 +2,12 @@
 """
 Telegram Controller for the Project Gutenberg Ebook Pipeline.
 
-Just send a number (e.g., `5`) or use commands:
+Just send a number (e.g., 5) or use commands:
   /run 10
   /run 10 science_fiction
-  /run 5 horror_gothic 99
+  /run 5 horror_gothic 59
   /status
   /retry
-  /cleanup
 """
 
 import asyncio
@@ -28,7 +27,7 @@ from telegram.ext import (
 
 from make_csv import NICHES
 from pipeline import get_system_status, run_end_to_end
-from publisher import cleanup_uploaded_local_files, upload_pending_books
+from publisher import upload_pending_books
 
 load_dotenv()
 
@@ -66,7 +65,7 @@ async def check_auth(update: Update) -> bool:
 def format_pipeline_report(res: dict) -> str:
     up = res["upload"]
     lines = [
-        "✅ Pipeline Complete",
+        "✅ Pipeline Complete" if res["fetcher_exit_code"] == 0 else "⚠️ Pipeline Finished with Fetcher Error",
         f"• Environment: {up['environment']}",
         f"• Requested: {res['requested']} ({res['niche']})",
         f"• Downloaded: {res['newly_downloaded']}",
@@ -77,6 +76,9 @@ def format_pipeline_report(res: dict) -> str:
     if up.get("cleaned_folders"):
         lines.append(f"• Auto-cleaned local folders: {up['cleaned_folders']}")
 
+    if res.get("fetcher_exit_code", 0) != 0 and res.get("fetcher_error"):
+        lines.append(f"\n⚠️ Fetcher stderr:\n{res['fetcher_error']}")
+
     if up["items"]:
         lines.append("\n📚 Uploaded Books:")
         for item in up["items"][:8]:
@@ -86,7 +88,7 @@ def format_pipeline_report(res: dict) -> str:
             lines.append(f"  ...and {len(up['items']) - 8} more.")
 
     if up["errors"]:
-        lines.append("\n⚠️ Errors (first 3):")
+        lines.append("\n⚠️ Upload Errors (first 3):")
         for err in up["errors"][:3]:
             lines.append(f"  - {err}")
 
@@ -113,7 +115,7 @@ async def execute_job(
         return
 
     async with JOB_LOCK:
-        price_note = f" | Price: {fixed_price}" if fixed_price else " | Price: auto"
+        price_note = f" | Price: ₹{fixed_price:g}" if fixed_price else " | Price: auto (₹49/₹59)"
         niche_note = niche or "mixed niches"
         await update.message.reply_text(
             f"🚀 Starting batch for {count} book(s) [{niche_note}{price_note}]...\n"
@@ -139,13 +141,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "📚 Gutenberg -> Web App Automation Bot Ready\n\n"
         "Quick usage:\n"
-        "• Send any number (e.g. `5`) to download, price & upload 5 books\n"
+        "• Send any number (e.g. 5) to download, price (₹49/₹59) & upload 5 books\n"
         "• /run 10 — download & upload 10 books across niches\n"
         "• /run 10 science_fiction — 10 books from one niche\n"
-        "• /run 5 horror_gothic 99 — 5 books with fixed price 99\n"
+        "• /run 5 horror_gothic 59 — 5 books with fixed price ₹59\n"
         "• /status — view download/upload history & disk space\n"
-        "• /retry — upload any downloaded books not yet uploaded\n"
-        "• /cleanup — delete local folders already uploaded to web app\n\n"
+        "• /retry — upload any downloaded books not yet uploaded\n\n"
+        "Queue rows and local folders clean up automatically after upload.\n\n"
         f"Niches: {niches_str}"
     )
 
@@ -172,7 +174,7 @@ async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     args = context.args or []
     if not args or not args[0].isdigit():
-        await update.message.reply_text("Usage: /run <count> [niche] [fixed_price]\nExample: /run 5 science_fiction 99")
+        await update.message.reply_text("Usage: /run <count> [niche] [fixed_price]\nExample: /run 5 science_fiction 59")
         return
 
     count = int(args[0])
@@ -201,22 +203,9 @@ async def cmd_retry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"Done retrying uploads ({res['environment']}):\n"
             f"• Uploaded: {res['uploaded']}\n"
             f"• Failed: {res['failed']}\n"
+            f"• Auto-cleaned folders: {res['cleaned_folders']}\n"
             f"• Missing local files: {res['missing_local_files']}"
         )
-
-
-async def cmd_cleanup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await check_auth(update):
-        return
-    if JOB_LOCK.locked():
-        await update.message.reply_text("⏳ Cannot clean up while a job is running.")
-        return
-    removed = await asyncio.to_thread(cleanup_uploaded_local_files)
-    st = get_system_status()
-    await update.message.reply_text(
-        f"🧹 Removed {removed} already-uploaded local book folder(s).\n"
-        f"Free disk space: {st['free_disk_gb']} GB"
-    )
 
 
 async def handle_plain_number(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -235,7 +224,7 @@ async def handle_plain_number(update: Update, context: ContextTypes.DEFAULT_TYPE
                 niche = token.strip().lower()
         await execute_job(update, count=count, niche=niche, fixed_price=fixed_price)
     else:
-        await update.message.reply_text("Send a number like `5` or use /run 5 [niche] [price]. Type /help for options.")
+        await update.message.reply_text("Send a number like 5 or use /run 5 [niche] [price]. Type /help for options.")
 
 
 def main():
@@ -248,7 +237,6 @@ def main():
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(CommandHandler("retry", cmd_retry))
-    app.add_handler(CommandHandler("cleanup", cmd_cleanup))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_plain_number))
 
     logger.info("Telegram bot polling started...")
