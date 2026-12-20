@@ -1,0 +1,11 @@
+{
+  "currency": "INR",
+  "currency_symbol": "₹",
+  "compare_at_markup_percent": 40,
+  "round_to_ending": 9,
+  "page_tiers": [
+    { "max_pages": 250, "price": 49 },
+    { "max_pages": 999999, "price": 59 }
+  ],
+  "niche_overrides": {}
+}
