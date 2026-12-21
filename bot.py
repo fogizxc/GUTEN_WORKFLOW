@@ -51,6 +51,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 JOB_LOCK = asyncio.Lock()
@@ -117,8 +118,15 @@ def format_download_report(res: dict) -> str:
 
 
 def format_push_report(res: dict) -> str:
+    if res["failed"] and res["uploaded"]:
+        heading = "⚠️ Push Partially Complete"
+    elif res["failed"]:
+        heading = "❌ Push Failed"
+    else:
+        heading = "✅ Push Complete"
+
     lines = [
-        "✅ Push Complete",
+        heading,
         f"• Environment: {res['environment']}",
         f"• Requested to push: {res['requested']}",
         f"• Uploaded to Web App: {res['uploaded']}",
@@ -162,6 +170,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /upload_history — summary (options: export, export all, search <word/id>, count)\n"
         "• /backup — sends both history CSVs + history_backup.db to Telegram\n"
         "• /restore_history — upload a backup .csv or .db to merge missing records safely\n"
+        "• /push_status — confirms recent upload results from permanent history\n"
         "• /status — full status dashboard\n"
         "• /cancel — cancel current step"
     )
@@ -189,6 +198,42 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"• Safety Backups: {backup_state}\n"
         f"• Free Disk: {st['free_disk_gb']} GB"
     )
+
+
+async def cmd_push_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    try:
+        st = await asyncio.to_thread(get_system_status)
+    except Exception:
+        logger.exception("Push status lookup failed")
+        await update.message.reply_text(
+            "⚠️ I couldn't read the local upload history. Please try /push_status again."
+        )
+        return
+
+    if st["total_uploaded"] == 0 and st["upload_failed"] == 0:
+        lines = [
+            f"ℹ️ No push attempts are recorded for '{st['environment']}' yet.",
+            "I can't confirm a store upload without a successful entry in upload history.",
+        ]
+    elif st["upload_failed"] and st["total_uploaded"]:
+        lines = [f"⚠️ Push status for '{st['environment']}': some uploads failed."]
+    elif st["upload_failed"]:
+        lines = [f"❌ Push status for '{st['environment']}': no successful uploads; failures recorded."]
+    else:
+        lines = [f"✅ Push status for '{st['environment']}': uploads are recorded as successful."]
+
+    lines.extend([
+        f"• Uploaded: {st['total_uploaded']}",
+        f"• Failed: {st['upload_failed']}",
+        f"• Still ready to push: {st['ready_to_push']}",
+    ])
+    if st["upload_failed"]:
+        lines.append("Check /upload_history before retrying failed books.")
+    if st["ready_to_push"]:
+        lines.append("To upload: send /push, then reply with a number or 'all'.")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def cmd_run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -519,6 +564,13 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await cmd_cancel(update, context)
         return
 
+    words = set(re.findall(r"[a-z0-9]+", lower))
+    if words.intersection({"push", "pushed", "pushing", "upload", "uploaded", "uploading"}) and words.intersection(
+        {"status", "work", "working", "success", "successful", "done", "result", "results", "store", "website"}
+    ):
+        await cmd_push_status(update, context)
+        return
+
     state = context.user_data.get("state")
 
     if state == "awaiting_csv":
@@ -582,7 +634,8 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     await update.message.reply_text(
-        "Use /run (download CSV), /push (upload books), /download_history, /upload_history, /backup, /restore_history, or /status."
+        "I didn't recognize that message. Use /run to download, /push to upload, or /push_status "
+        "to check recorded uploads. Other options: /download_history, /upload_history, /backup, /restore_history, /status."
     )
 
 
@@ -595,6 +648,7 @@ def main():
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("run", cmd_run))
     app.add_handler(CommandHandler("push", cmd_push))
+    app.add_handler(CommandHandler(["push_status", "upload_status"], cmd_push_status))
     app.add_handler(CommandHandler(["download_history", "dlhistory"], cmd_download_history))
     app.add_handler(CommandHandler(["upload_history", "uphistory"], cmd_upload_history))
     app.add_handler(CommandHandler("backup", cmd_backup))

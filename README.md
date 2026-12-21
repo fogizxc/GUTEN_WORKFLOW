@@ -6,6 +6,7 @@ Two-step Telegram-controlled Project Gutenberg scraping and ebook website publis
 
 - `/run` (or `run`) — Prompts for a `.csv` file, checks **both** `download_history` and `upload_history`, and downloads only genuinely new books into `downloads/`.
 - `/push` (or `push`) — Displays available range (`1` to `N`) in `downloads/`, double-checks `upload_history`, uploads with ₹49/₹59 pricing, records permanently in `upload_history`, and deletes only verified-uploaded local folders.
+- `/push_status` — Confirms production/mock upload counts from the local permanent history; natural-language push-status questions get the same check.
 - `/download_history` — View permanent Day-1-to-present download history (`export`, `search <query>`, `count`).
 - `/upload_history` — View permanent Day-1-to-present upload history (`export`, `export all`, `search <query>`, `count`).
 - `/backup` — Refreshes `state/backups/` and sends both history CSVs plus `history_backup.db` straight to Telegram.
